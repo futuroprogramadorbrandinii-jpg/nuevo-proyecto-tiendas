@@ -50,8 +50,14 @@ public class Inventario {
 
     public Producto agregarProducto(String nombre, BigDecimal precioVenta, int umbralAviso)
             throws IOException {
+        return agregarProducto(nombre, precioVenta, umbralAviso, 0);
+    }
+
+    public Producto agregarProducto(
+            String nombre, BigDecimal precioVenta, int umbralAviso, int existenciasIniciales)
+            throws IOException {
         Producto producto = new Producto(
-                siguienteId, nombre, normalizarDinero(precioVenta), 0, umbralAviso);
+                siguienteId, nombre, normalizarDinero(precioVenta), existenciasIniciales, umbralAviso);
         siguienteId++;
         productos.put(producto.getId(), producto);
         try {
@@ -62,6 +68,20 @@ public class Inventario {
             throw ex;
         }
         return producto;
+    }
+
+    public void editarProducto(long productoId, String nombre, BigDecimal precioVenta,
+            int umbralAviso, int existencias) throws IOException {
+        Producto anterior = obtenerProducto(productoId);
+        Producto editado = new Producto(
+                productoId, nombre, normalizarDinero(precioVenta), existencias, umbralAviso);
+        productos.put(productoId, editado);
+        try {
+            guardar();
+        } catch (IOException ex) {
+            productos.put(productoId, anterior);
+            throw ex;
+        }
     }
 
     public void registrarVenta(long productoId, int cantidad) throws IOException {
