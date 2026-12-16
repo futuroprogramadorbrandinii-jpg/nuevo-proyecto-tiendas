@@ -4,12 +4,12 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,13 +19,15 @@ import java.util.Map;
 
 public class Inventario {
     private static final int MARCA_ARCHIVO = 0x544E4441;
-    private static final int VERSION_ARCHIVO = 1;
+    private static final int VERSION_ARCHIVO = 2; // la versión 1 (sin unidades ni cierres) se sigue leyendo
     private static final int MAX_PRODUCTOS = 100000;
     private static final int MAX_MOVIMIENTOS = 1000000;
+    private static final int MAX_CIERRES = 100000;
 
     private final Path archivo;
     private final Map<Long, Producto> productos = new LinkedHashMap<>();
-    private final List<Movimiento> movimientos = new ArrayList<>();
+    private final List<Movimiento> movimientos = new ArrayList<>(); // más reciente primero
+    private final List<CierreCaja> cierres = new ArrayList<>();     // más reciente primero
     private long siguienteId = 1;
 
     public Inventario() throws IOException {
@@ -48,16 +50,16 @@ public class Inventario {
         return Collections.unmodifiableList(new ArrayList<>(movimientos));
     }
 
-    public Producto agregarProducto(String nombre, BigDecimal precioVenta, int umbralAviso)
-            throws IOException {
-        return agregarProducto(nombre, precioVenta, umbralAviso, 0);
+    public List<CierreCaja> getCierres() {
+        return Collections.unmodifiableList(new ArrayList<>(cierres));
     }
 
-    public Producto agregarProducto(
-            String nombre, BigDecimal precioVenta, int umbralAviso, int existenciasIniciales)
-            throws IOException {
+    // ---------- productos ----------
+
+    public Producto agregarProducto(String nombre, Producto.Unidad unidad, BigDecimal precioVenta,
+            BigDecimal existencias, BigDecimal umbralAviso) throws IOException {
         Producto producto = new Producto(
-                siguienteId, nombre, normalizarDinero(precioVenta), existenciasIniciales, umbralAviso);
+                siguienteId, nombre, unidad, normalizarDinero(precioVenta), existencias, umbralAviso);
         siguienteId++;
         productos.put(producto.getId(), producto);
         try {
@@ -70,12 +72,12 @@ public class Inventario {
         return producto;
     }
 
-    public void editarProducto(long productoId, String nombre, BigDecimal precioVenta,
-            int umbralAviso, int existencias) throws IOException {
+    public void editarProducto(long productoId, String nombre, Producto.Unidad unidad,
+            BigDecimal precioVenta, BigDecimal existencias, BigDecimal umbralAviso)
+            throws IOException {
         Producto anterior = obtenerProducto(productoId);
-        Producto editado = new Producto(
-                productoId, nombre, normalizarDinero(precioVenta), existencias, umbralAviso);
-        productos.put(productoId, editado);
+        productos.put(productoId, new Producto(
+                productoId, nombre, unidad, normalizarDinero(precioVenta), existencias, umbralAviso));
         try {
             guardar();
         } catch (IOException ex) {
@@ -84,67 +86,104 @@ public class Inventario {
         }
     }
 
-    public void registrarVenta(long productoId, int cantidad) throws IOException {
-        Producto producto = obtenerProducto(productoId);
-        validarCantidad(cantidad);
-        if (cantidad > producto.getExistencias()) {
-            throw new IllegalArgumentException(
-                    "No hay existencias suficientes. Disponibles: " + producto.getExistencias() + ".");
+    public void eliminarProducto(long productoId) throws IOException {
+        Producto anterior = obtenerProducto(productoId);
+        productos.remove(productoId);
+        try {
+            guardar();
+        } catch (IOException ex) {
+            productos.put(productoId, anterior);
+            throw ex;
         }
-        Movimiento movimiento = new Movimiento(
-                Movimiento.Tipo.VENTA,
-                producto.getId(),
-                producto.getNombre(),
-                cantidad,
-                producto.getPrecioVenta(),
+    }
+
+    // ---------- ventas ----------
+
+    public void registrarVenta(long productoId, BigDecimal cantidad) throws IOException {
+        Producto producto = obtenerProducto(productoId);
+        BigDecimal c = producto.getUnidad().normalizar(cantidad);
+        if (c.signum() <= 0) {
+            throw new IllegalArgumentException("La cantidad debe ser mayor que cero.");
+        }
+        if (c.compareTo(producto.getExistencias()) > 0) {
+            throw new IllegalArgumentException("No hay existencias suficientes. Disponibles: "
+                    + producto.getUnidad().formato(producto.getExistencias()) + ".");
+        }
+        Movimiento movimiento = new Movimiento(Movimiento.Tipo.VENTA, producto.getId(),
+                producto.getNombre(), producto.getUnidad(), c, producto.getPrecioVenta(),
                 LocalDateTime.now());
-        producto.quitarExistencias(cantidad);
+        producto.quitarExistencias(c);
         movimientos.add(0, movimiento);
         try {
             guardar();
         } catch (IOException ex) {
             movimientos.remove(0);
-            producto.agregarExistencias(cantidad);
+            producto.agregarExistencias(c);
             throw ex;
         }
     }
 
-    public void registrarCompra(long productoId, int cantidad, BigDecimal costoUnitario)
-            throws IOException {
-        Producto producto = obtenerProducto(productoId);
-        validarCantidad(cantidad);
-        BigDecimal costo = normalizarDinero(costoUnitario);
-        Movimiento movimiento = new Movimiento(
-                Movimiento.Tipo.COMPRA,
-                producto.getId(),
-                producto.getNombre(),
-                cantidad,
-                costo,
-                LocalDateTime.now());
-        producto.agregarExistencias(cantidad);
-        movimientos.add(0, movimiento);
-        try {
-            guardar();
-        } catch (IOException ex) {
-            movimientos.remove(0);
-            producto.quitarExistencias(cantidad);
-            throw ex;
-        }
-    }
-
-    public BigDecimal totalDelDia(Movimiento.Tipo tipo, LocalDate fecha) {
-        if (tipo == null || fecha == null) {
-            throw new IllegalArgumentException("El tipo y la fecha son obligatorios.");
-        }
+    public static BigDecimal total(List<Movimiento> lista) {
         BigDecimal total = BigDecimal.ZERO;
-        for (Movimiento movimiento : movimientos) {
-            if (movimiento.getTipo() == tipo
-                    && movimiento.getFecha().toLocalDate().equals(fecha)) {
-                total = total.add(movimiento.getTotal());
-            }
+        for (Movimiento m : lista) {
+            total = total.add(m.getTotal());
         }
         return total;
     }
+
+    /** Ventas con fecha posterior a "desde" y hasta "hasta" (inclusive), más recientes primero. */
+    public List<Movimiento> ventasEntre(LocalDateTime desde, LocalDateTime hasta) {
+        List<Movimiento> resultado = new ArrayList<>();
+        for (Movimiento m : movimientos) {
+            if (m.getTipo() == Movimiento.Tipo.VENTA
+                    && m.getFecha().isAfter(desde) && !m.getFecha().isAfter(hasta)) {
+                resultado.add(m);
+            }
+        }
+        return resultado;
+    }
+
+    // ---------- cierres de caja ----------
+
+    private LocalDateTime ultimoCorte() {
+        return cierres.isEmpty() ? LocalDateTime.MIN : cierres.get(0).getFecha();
+    }
+
+    /** Ventas hechas desde el último cierre de caja. */
+    public List<Movimiento> ventasAbiertas() {
+        return ventasEntre(ultimoCorte(), LocalDateTime.MAX);
+    }
+
+    public List<Movimiento> ventasDeCierre(CierreCaja cierre) {
+        int i = cierres.indexOf(cierre);
+        LocalDateTime desde = (i < 0 || i + 1 >= cierres.size())
+                ? LocalDateTime.MIN : cierres.get(i + 1).getFecha();
+        return ventasEntre(desde, cierre.getFecha());
+    }
+
+    public CierreCaja cerrarCaja(BigDecimal cuentaExtra) throws IOException {
+        BigDecimal total = total(ventasAbiertas());
+        if (total.signum() == 0) {
+            throw new IllegalArgumentException("No hay ventas para cerrar la caja.");
+        }
+        BigDecimal extra = cuentaExtra == null
+                ? BigDecimal.ZERO : cuentaExtra.setScale(2, RoundingMode.HALF_UP);
+        if (extra.signum() < 0 || extra.compareTo(total) > 0) {
+            throw new IllegalArgumentException(
+                    "La cuenta extra no puede ser negativa ni mayor que lo vendido.");
+        }
+        CierreCaja cierre = new CierreCaja(LocalDateTime.now(), total, extra);
+        cierres.add(0, cierre);
+        try {
+            guardar();
+        } catch (IOException ex) {
+            cierres.remove(0);
+            throw ex;
+        }
+        return cierre;
+    }
+
+    // ---------- validaciones ----------
 
     private Producto obtenerProducto(long productoId) {
         Producto producto = productos.get(productoId);
@@ -154,17 +193,21 @@ public class Inventario {
         return producto;
     }
 
-    private void validarCantidad(int cantidad) {
-        if (cantidad <= 0) {
-            throw new IllegalArgumentException("La cantidad debe ser un entero mayor que cero.");
-        }
-    }
-
     private BigDecimal normalizarDinero(BigDecimal valor) {
         if (valor == null || valor.signum() <= 0) {
             throw new IllegalArgumentException("El importe debe ser mayor que cero.");
         }
-        return valor.setScale(2, java.math.RoundingMode.HALF_UP);
+        return valor.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    // ---------- almacenamiento ----------
+
+    private Producto.Unidad leerUnidad(DataInputStream entrada) throws IOException {
+        int indice = entrada.readUnsignedByte();
+        if (indice >= Producto.Unidad.values().length) {
+            throw new IOException("El archivo contiene una unidad desconocida.");
+        }
+        return Producto.Unidad.values()[indice];
     }
 
     private void cargar() throws IOException {
@@ -173,7 +216,11 @@ public class Inventario {
         }
         try (DataInputStream entrada = new DataInputStream(
                 new BufferedInputStream(Files.newInputStream(archivo)))) {
-            if (entrada.readInt() != MARCA_ARCHIVO || entrada.readInt() != VERSION_ARCHIVO) {
+            if (entrada.readInt() != MARCA_ARCHIVO) {
+                throw new IOException("El archivo de inventario no tiene un formato compatible.");
+            }
+            int version = entrada.readInt();
+            if (version != 1 && version != 2) {
                 throw new IOException("El archivo de inventario no tiene un formato compatible.");
             }
             int cantidadProductos = leerConteo(entrada, MAX_PRODUCTOS, "productos");
@@ -181,10 +228,18 @@ public class Inventario {
             for (int i = 0; i < cantidadProductos; i++) {
                 long id = entrada.readLong();
                 String nombre = entrada.readUTF();
+                Producto.Unidad unidad = version >= 2 ? leerUnidad(entrada) : Producto.Unidad.PIEZA;
                 BigDecimal precio = new BigDecimal(entrada.readUTF());
-                int existencias = entrada.readInt();
-                int umbral = entrada.readInt();
-                Producto producto = new Producto(id, nombre, precio, existencias, umbral);
+                BigDecimal existencias;
+                BigDecimal umbral;
+                if (version >= 2) {
+                    existencias = new BigDecimal(entrada.readUTF());
+                    umbral = new BigDecimal(entrada.readUTF());
+                } else {
+                    existencias = BigDecimal.valueOf(entrada.readInt());
+                    umbral = BigDecimal.valueOf(entrada.readInt());
+                }
+                Producto producto = new Producto(id, nombre, unidad, precio, existencias, umbral);
                 if (productos.put(id, producto) != null) {
                     throw new IOException("El archivo contiene IDs de producto repetidos.");
                 }
@@ -201,11 +256,22 @@ public class Inventario {
                 Movimiento.Tipo tipo = Movimiento.Tipo.values()[tipoGuardado];
                 long idProducto = entrada.readLong();
                 String nombre = entrada.readUTF();
-                int cantidad = entrada.readInt();
+                Producto.Unidad unidad = version >= 2 ? leerUnidad(entrada) : Producto.Unidad.PIEZA;
+                BigDecimal cantidad = version >= 2
+                        ? new BigDecimal(entrada.readUTF()) : BigDecimal.valueOf(entrada.readInt());
                 BigDecimal precio = new BigDecimal(entrada.readUTF());
                 LocalDateTime fecha = LocalDateTime.parse(entrada.readUTF());
                 movimientos.add(new Movimiento(
-                        tipo, idProducto, nombre, cantidad, precio, fecha));
+                        tipo, idProducto, nombre, unidad, cantidad, precio, fecha));
+            }
+            if (version >= 2) {
+                int cantidadCierres = leerConteo(entrada, MAX_CIERRES, "cierres de caja");
+                for (int i = 0; i < cantidadCierres; i++) {
+                    LocalDateTime fecha = LocalDateTime.parse(entrada.readUTF());
+                    BigDecimal total = new BigDecimal(entrada.readUTF());
+                    BigDecimal extra = new BigDecimal(entrada.readUTF());
+                    cierres.add(new CierreCaja(fecha, total, extra));
+                }
             }
             if (entrada.read() != -1) {
                 throw new IOException("El archivo de inventario contiene datos inesperados.");
@@ -235,21 +301,29 @@ public class Inventario {
             salida.writeInt(MARCA_ARCHIVO);
             salida.writeInt(VERSION_ARCHIVO);
             salida.writeInt(productos.size());
-            for (Producto producto : productos.values()) {
-                salida.writeLong(producto.getId());
-                salida.writeUTF(producto.getNombre());
-                salida.writeUTF(producto.getPrecioVenta().toPlainString());
-                salida.writeInt(producto.getExistencias());
-                salida.writeInt(producto.getUmbralAviso());
+            for (Producto p : productos.values()) {
+                salida.writeLong(p.getId());
+                salida.writeUTF(p.getNombre());
+                salida.writeByte(p.getUnidad().ordinal());
+                salida.writeUTF(p.getPrecioVenta().toPlainString());
+                salida.writeUTF(p.getExistencias().toPlainString());
+                salida.writeUTF(p.getUmbralAviso().toPlainString());
             }
             salida.writeInt(movimientos.size());
-            for (Movimiento movimiento : movimientos) {
-                salida.writeByte(movimiento.getTipo().ordinal());
-                salida.writeLong(movimiento.getProductoId());
-                salida.writeUTF(movimiento.getNombreProducto());
-                salida.writeInt(movimiento.getCantidad());
-                salida.writeUTF(movimiento.getPrecioUnitario().toPlainString());
-                salida.writeUTF(movimiento.getFecha().toString());
+            for (Movimiento m : movimientos) {
+                salida.writeByte(m.getTipo().ordinal());
+                salida.writeLong(m.getProductoId());
+                salida.writeUTF(m.getNombreProducto());
+                salida.writeByte(m.getUnidad().ordinal());
+                salida.writeUTF(m.getCantidad().toPlainString());
+                salida.writeUTF(m.getPrecioUnitario().toPlainString());
+                salida.writeUTF(m.getFecha().toString());
+            }
+            salida.writeInt(cierres.size());
+            for (CierreCaja c : cierres) {
+                salida.writeUTF(c.getFecha().toString());
+                salida.writeUTF(c.getTotalVentas().toPlainString());
+                salida.writeUTF(c.getCuentaExtra().toPlainString());
             }
         }
         try {

@@ -23,3 +23,4 @@ java interfazgrafica
 ```
 
 Los datos se guardan en `.tienda-local\inventario.dat` dentro de la carpeta personal del usuario. La diferencia diaria es ventas registradas menos compras registradas; no incluye otros gastos del negocio.
+
